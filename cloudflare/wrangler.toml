@@ -1,0 +1,10 @@
+name = "hyundai-admin-users"
+main = "worker.js"
+compatibility_date = "2026-12-09"
+
+[vars]
+ADMIN_EMAIL = "fernandezj745@gmail.com"
+workers_dev = true
+
+[triggers]
+crons = ["17 4 * * *"]

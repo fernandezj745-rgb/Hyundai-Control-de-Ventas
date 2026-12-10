@@ -1,0 +1,521 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // IDENTIFICACIÓN Y ROLES
+    // ==========================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function principalAdmin() {
+      return signedIn()
+        && request.auth.token.email == 'fernandezj745@gmail.com';
+    }
+
+    function profileExists() {
+      return signedIn()
+        && exists(
+          /databases/$(database)/documents/profiles/$(request.auth.uid)
+        );
+    }
+
+    function myProfile() {
+      return get(
+        /databases/$(database)/documents/profiles/$(request.auth.uid)
+      ).data;
+    }
+
+    // Una cuenta desactivada pierde acceso incluso si conserva un token vigente.
+    // El valor por defecto false mantiene compatibilidad con perfiles antiguos.
+    function profileEnabled() {
+      return profileExists()
+        && myProfile().get('disabled', false) != true;
+    }
+
+    // La asignación permite consultar la ficha del PDV, incluso si está inactivo.
+    // Al retirar un PDV del perfil, el acceso a sus datos históricos también se revoca.
+    function profileHasPdv(pdvId) {
+      return profileEnabled()
+        && myProfile().pdvIds is list
+        && pdvId is string
+        && pdvId in myProfile().pdvIds;
+    }
+
+    // Para acceder a datos operativos, el PDV también debe existir y estar activo.
+    function hasPdv(pdvId) {
+      return principalAdmin()
+        || (
+          profileHasPdv(pdvId)
+          && exists(/databases/$(database)/documents/pdvs/$(pdvId))
+          && get(/databases/$(database)/documents/pdvs/$(pdvId)).data.active == true
+        );
+    }
+
+    function isPdvAdmin(pdvId) {
+      return principalAdmin()
+        || (
+          hasPdv(pdvId)
+          && myProfile().role == 'pdv_admin'
+        );
+    }
+
+    function validPdvCreate() {
+      return signedIn()
+        && request.resource.data.pdvId is string
+        && hasPdv(request.resource.data.pdvId);
+    }
+
+    function validPdvUpdate() {
+      return signedIn()
+        && resource.data.pdvId is string
+        && request.resource.data.pdvId == resource.data.pdvId
+        && hasPdv(resource.data.pdvId);
+    }
+
+    // ==========================================
+    // PDV
+    // ==========================================
+
+    match /pdvs/{pdvId} {
+      allow read: if principalAdmin() || profileHasPdv(pdvId);
+
+      allow create, update: if principalAdmin();
+      allow delete: if false;
+    }
+
+    // ==========================================
+    // PERFILES
+    // ==========================================
+
+    match /profiles/{uid} {
+      allow read: if principalAdmin()
+        || (signedIn() && request.auth.uid == uid);
+
+      allow create, update: if principalAdmin();
+
+      allow delete: if principalAdmin();
+    }
+
+    // ==========================================
+    // VENTAS
+    // ==========================================
+
+    match /sales/{saleId} {
+      // Permite comprobar la inexistencia de un ID antes de crear una venta
+      // idempotente. No concede lectura de documentos existentes de otro PDV.
+      allow get: if principalAdmin()
+        || (resource == null && profileEnabled())
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+      allow list: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.id == saleId
+        && request.resource.data.amount is number
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity > 0
+        && (
+          (request.resource.data.get('source', '') == 'direct-category'
+            && isPdvAdmin(request.resource.data.pdvId))
+          || (request.resource.data.get('source', '') != 'direct-category')
+        );
+
+      // Las cargas directas solo las administra el principal o el
+      // administrador del PDV asignado. Los embajadores no pueden crearlas,
+      // editarlas ni borrarlas. Las ventas normales conservan sus permisos.
+      allow update: if principalAdmin()
+        || (
+          resource.data.get('source', '') == 'direct-category'
+          && request.resource.data.get('source', '') == 'direct-category'
+          && resource.data.pdvId is string
+          && request.resource.data.pdvId == resource.data.pdvId
+          && isPdvAdmin(resource.data.pdvId)
+          && request.resource.data.amount is number
+          && request.resource.data.amountNet is number
+          && request.resource.data.unitPriceNet is number
+          && request.resource.data.quantity == 1
+        )
+        || (
+          validPdvUpdate()
+          && resource.data.get('source', '') != 'direct-category'
+          && resource.data.ownerUid == request.auth.uid
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'quantity',
+            'unitPriceNet',
+            'amountNet',
+            'amount',
+            'updatedAt',
+            'updatedBy'
+          ])
+          && request.resource.data.quantity is int
+          && request.resource.data.quantity > 0
+          && request.resource.data.unitPriceNet is number
+          && request.resource.data.unitPriceNet > 0
+          && request.resource.data.amountNet is number
+          && request.resource.data.amount is number
+          && request.resource.data.updatedBy == request.auth.token.email
+        );
+
+      allow delete: if principalAdmin()
+        || (
+          resource.data.get('source', '') == 'direct-category'
+          && resource.data.pdvId is string
+          && isPdvAdmin(resource.data.pdvId)
+        )
+        || (
+          resource.data.get('source', '') != 'direct-category'
+          && resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+          && resource.data.ownerUid == request.auth.uid
+        );
+    }
+
+    // Auditoría inmutable de correcciones y eliminaciones de ventas.
+    match /sales_audit/{auditId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && isPdvAdmin(resource.data.pdvId)
+        );
+
+      allow create: if signedIn()
+        && request.resource.data.pdvId is string
+        && hasPdv(request.resource.data.pdvId)
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.saleId is string
+        && request.resource.data.action in ['update', 'delete']
+        && (
+          principalAdmin()
+          || isPdvAdmin(request.resource.data.pdvId)
+          || request.resource.data.ownerUid == request.auth.uid
+        );
+
+      allow update, delete: if false;
+    }
+
+    // ==========================================
+    // METAS Y CONFIGURACIONES
+    // IMPORTANTE: incluye settings/goals
+    // y settings/goals_ID_DEL_PDV
+    // ==========================================
+
+    match /settings/{settingId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if principalAdmin()
+        || (
+          request.resource.data.pdvId is string
+          && isPdvAdmin(request.resource.data.pdvId)
+        );
+
+      allow update: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && isPdvAdmin(resource.data.pdvId)
+          && request.resource.data.pdvId == resource.data.pdvId
+        );
+
+      allow delete: if principalAdmin();
+    }
+
+    // ==========================================
+    // CATÁLOGO DE REFERENCIAS
+    // ==========================================
+
+    match /catalog/{catalogId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && isPdvAdmin(request.resource.data.pdvId)
+        && request.resource.data.category is int
+        && request.resource.data.reference is string
+        && request.resource.data.plu is string
+        && request.resource.data.ean is string
+        && request.resource.data.active == true
+        && request.resource.data.createdBy == request.auth.token.email;
+
+      allow update: if validPdvUpdate()
+        && isPdvAdmin(resource.data.pdvId)
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'category',
+            'reference',
+            'plu',
+            'ean',
+            'active',
+            'updatedAt',
+            'updatedBy'
+          ]);
+
+      allow delete: if false;
+    }
+
+    // ==========================================
+    // INVENTARIO
+    // ==========================================
+
+    match /inventory/{inventoryId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && isPdvAdmin(request.resource.data.pdvId)
+        && request.resource.data.catalogId == inventoryId
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity == 0;
+
+      // Cambios descriptivos solo para administradores del PDV.
+      allow update: if validPdvUpdate()
+        && isPdvAdmin(resource.data.pdvId)
+        && request.resource.data.quantity == resource.data.quantity
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'category',
+            'reference',
+            'plu',
+            'ean',
+            'updatedAt'
+          ]);
+
+      // Ajustes de existencias con movimiento vinculado.
+      allow update: if validPdvUpdate()
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'quantity',
+            'updatedAt',
+            'updatedBy',
+            'updatedByUid',
+            'lastMovementId'
+          ])
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity >= 0
+        && request.resource.data.updatedBy == request.auth.token.email
+        && request.resource.data.updatedByUid == request.auth.uid
+        && request.resource.data.lastMovementId is string
+        && existsAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        ).data.pdvId == resource.data.pdvId
+        && getAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        ).data.inventoryId == inventoryId
+        && getAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        ).data.previous == resource.data.quantity
+        && getAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        ).data.final == request.resource.data.quantity
+        && getAfter(
+          /databases/$(database)/documents/inventory_movements/$(request.resource.data.lastMovementId)
+        ).data.ownerUid == request.auth.uid;
+
+      allow delete: if false;
+    }
+
+    // ==========================================
+    // MOVIMIENTOS DE INVENTARIO
+    // ==========================================
+
+    match /inventory_movements/{movementId} {
+      // El flujo de venta verifica que no exista ya el movimiento con ese ID.
+      // La excepción aplica solo a documentos inexistentes y perfiles activos.
+      allow get: if principalAdmin()
+        || (resource == null && profileEnabled())
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+      allow list: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerEmail == request.auth.token.email
+        && request.resource.data.type in ['sale', 'sale-cancelled', 'in', 'adjust']
+        // Los ingresos y ajustes manuales solo los puede registrar un administrador del PDV.
+        // Las ventas y sus reversos se mantienen disponibles para el flujo operativo del embajador.
+        && (
+          request.resource.data.type in ['in', 'adjust']
+            ? isPdvAdmin(request.resource.data.pdvId)
+            : true
+        )
+        && request.resource.data.inventoryId is string
+        && request.resource.data.previous is int
+        && request.resource.data.change is int
+        && request.resource.data.final is int
+        && request.resource.data.final >= 0
+        && request.resource.data.final
+          == request.resource.data.previous + request.resource.data.change
+        && existsAfter(
+          /databases/$(database)/documents/inventory/$(request.resource.data.inventoryId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/inventory/$(request.resource.data.inventoryId)
+        ).data.pdvId == request.resource.data.pdvId
+        && getAfter(
+          /databases/$(database)/documents/inventory/$(request.resource.data.inventoryId)
+        ).data.quantity == request.resource.data.final
+        && getAfter(
+          /databases/$(database)/documents/inventory/$(request.resource.data.inventoryId)
+        ).data.lastMovementId == movementId
+        // Un reverso no puede inventarse: debe corresponder a una venta
+        // existente antes de la transacción y eliminada en esta misma operación.
+        && (
+          request.resource.data.type != 'sale-cancelled'
+          || (
+            request.resource.data.saleId is string
+            && exists(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            )
+            && get(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            ).data.pdvId == request.resource.data.pdvId
+            && get(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            ).data.quantity == request.resource.data.change
+            && get(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            ).data.reference == request.resource.data.reference
+            && get(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            ).data.category == request.resource.data.category
+            && !existsAfter(
+              /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+            )
+            && (
+              principalAdmin()
+              || get(
+                /databases/$(database)/documents/sales/$(request.resource.data.saleId)
+              ).data.ownerUid == request.auth.uid
+            )
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+    // ==========================================
+    // COMPETENCIA
+    // ==========================================
+
+    match /competition/{entryId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerEmail == request.auth.token.email;
+
+      allow update: if validPdvUpdate()
+        && (
+          isPdvAdmin(resource.data.pdvId)
+          || resource.data.ownerUid == request.auth.uid
+        );
+
+      allow delete: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && isPdvAdmin(resource.data.pdvId)
+        );
+    }
+
+    // ==========================================
+    // CATÁLOGO GLOBAL DE MARCAS DE COMPETENCIA
+    // Todos los usuarios activos pueden consultar; solo el administrador principal modifica.
+    // Las marcas se retiran con active=false para conservar referencias históricas.
+    // ==========================================
+
+    match /competitor_brands/{brandId} {
+      allow read: if profileEnabled();
+      allow create, update, delete: if principalAdmin();
+    }
+
+    // ==========================================
+    // REPORTES DIARIOS
+    // ==========================================
+
+    match /daily_reports/{reportId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create: if validPdvCreate()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(7, 'd');
+
+      // Los reportes son inmutables después de crearse. Así, el autor no puede
+      // extender expiresAt ni reemplazar el contenido para prolongar su retención.
+      // La limpieza automática elimina el documento al vencer expiresAt.
+      allow update: if false;
+
+      // El borrado manual del historial compartido queda reservado al administrador principal.
+      allow delete: if principalAdmin();
+    }
+
+    // ==========================================
+    // INFORMACIÓN COMPARTIDA
+    // ==========================================
+
+    match /shared/{documentId} {
+      allow read: if principalAdmin()
+        || (
+          resource.data.pdvId is string
+          && hasPdv(resource.data.pdvId)
+        );
+
+      allow create, update: if principalAdmin()
+        || (
+          request.resource.data.pdvId is string
+          && isPdvAdmin(request.resource.data.pdvId)
+        );
+
+      allow delete: if principalAdmin();
+    }
+
+    // ==========================================
+    // BLOQUEO DE TODO LO NO AUTORIZADO
+    // ==========================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
